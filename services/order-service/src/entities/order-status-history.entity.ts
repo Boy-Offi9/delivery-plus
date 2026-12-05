@@ -1,6 +1,5 @@
-import { Column, CreateDateColumn, Entity, Index, ManyToOne, PrimaryGeneratedColumn } from 'typeorm';
+import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn } from 'typeorm';
 import { OrderStatus } from '@food-delivery/shared';
-import { Order } from './order.entity';
 
 /** Who made a status change (#217): the platform's actors, mapped from the JWT role or the event source. */
 export enum OrderHistoryActorType {
@@ -15,6 +14,9 @@ export enum OrderHistoryActorType {
  * One append-only row per order status transition (#217). Written in the same transaction as the
  * compare-and-set that moved the order, so a row exists exactly when the transition won. Never
  * updated or deleted; `from` is null for the order's creation row.
+ *
+ * `orderId` is a plain column with the FK in the migration (no relation object): the history is
+ * never loaded through an Order, and a relation would map a second `orderId` column.
  */
 @Entity('order_status_history')
 @Index('IDX_order_status_history_order_at', ['orderId', 'at'])
@@ -22,10 +24,6 @@ export class OrderStatusHistory {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
 
-  @ManyToOne(() => Order, { onDelete: 'CASCADE' })
-  order!: Order;
-
-  @Index()
   @Column({ type: 'uuid' })
   orderId!: string;
 
