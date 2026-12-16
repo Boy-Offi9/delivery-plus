@@ -1,4 +1,4 @@
-import { GUARDS_METADATA } from '@nestjs/common/constants';
+import { GUARDS_METADATA, ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
 import { JwtAuthGuard, JwtPayload, ROLES_KEY, RolesGuard, UserRole } from '@food-delivery/shared';
 import type { Response } from 'express';
 import { DeliveriesController } from './deliveries.controller';
@@ -51,6 +51,30 @@ describe('DeliveriesController', () => {
       expect(other).toMatchObject({ driverPhone: null });
     }
     expect(phones.forCustomer).toHaveBeenCalledTimes(1);
+  });
+
+  describe('UUID validation on path params (#343)', () => {
+    // Nest stores route-argument metadata on the controller class, keyed by method name.
+    const argsOf = (name: string): Record<string, any> =>
+      Reflect.getMetadata(ROUTE_ARGS_METADATA, DeliveriesController, name) ?? {};
+    const routeMethods = Object.getOwnPropertyNames(DeliveriesController.prototype).filter(
+      (name) => name !== 'constructor' && Object.keys(argsOf(name)).length > 0,
+    );
+    const idParams = routeMethods.flatMap((name) =>
+      Object.values(argsOf(name))
+        .filter((entry: any) => entry?.data === 'id' || entry?.data === 'orderId')
+        .map((entry: any) => ({ method: name, data: entry.data, pipes: entry.pipes ?? [] })),
+    );
+
+    it('every id/orderId path param in the controller is validated by ParseUUIDPipe', () => {
+      const unguarded = idParams.filter((p) => !p.pipes.some((pipe: any) => pipe.constructor.name === 'ParseUUIDPipe'));
+      expect(unguarded).toEqual([]);
+    });
+
+    it('covers all nine patched params (8 id + 1 orderId)', () => {
+      expect(idParams.filter((p) => p.data === 'id').length).toBe(8);
+      expect(idParams.filter((p) => p.data === 'orderId').length).toBe(1);
+    });
   });
 
   describe('GET me/current', () => {

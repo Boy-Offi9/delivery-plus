@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, HttpStatus, Param, Post, Query, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpStatus, Param, ParseUUIDPipe, Post, Query, Res, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiNoContentResponse, ApiOkResponse } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { JwtAuthGuard, CurrentUser, JwtPayload, Roles, RolesGuard, UserRole } from '@food-delivery/shared';
@@ -41,25 +41,25 @@ export class DeliveriesController {
 
   @Post(':id/assign')
   @ApiOperation({ summary: 'Auto-assign the next available driver to a delivery' })
-  assign(@Param('id') id: string, @CurrentUser() user: JwtPayload, @Headers('authorization') authHeader: string) {
+  assign(@Param('id', new ParseUUIDPipe()) id: string, @CurrentUser() user: JwtPayload, @Headers('authorization') authHeader: string) {
     return this.deliveriesService.assignDriver(id, { userId: user.sub, role: user.role, authHeader });
   }
 
   @Post(':id/pickup')
   @ApiOperation({ summary: 'Driver marks the order as picked up from the restaurant' })
-  pickup(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+  pickup(@Param('id', new ParseUUIDPipe()) id: string, @CurrentUser() user: JwtPayload) {
     return this.deliveriesService.pickup(id, user.sub, user.role);
   }
 
   @Post(':id/start')
   @ApiOperation({ summary: 'Driver starts the delivery run (PICKED_UP -> IN_TRANSIT)' })
-  start(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+  start(@Param('id', new ParseUUIDPipe()) id: string, @CurrentUser() user: JwtPayload) {
     return this.deliveriesService.start(id, user.sub, user.role);
   }
 
   @Post(':id/complete')
   @ApiOperation({ summary: 'Driver marks the delivery as completed' })
-  complete(@Param('id') id: string, @CurrentUser() user: JwtPayload) {
+  complete(@Param('id', new ParseUUIDPipe()) id: string, @CurrentUser() user: JwtPayload) {
     return this.deliveriesService.complete(id, user.sub, user.role);
   }
 
@@ -71,7 +71,7 @@ export class DeliveriesController {
       'with the reason and a collected payment is refunded in full (#53/#56). Repeating it is safe.',
   })
   cancel(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe()) id: string,
     @CurrentUser() user: JwtPayload,
     @Headers('authorization') authHeader: string,
     @Body() dto: CancelDeliveryDto,
@@ -140,7 +140,7 @@ export class DeliveriesController {
   })
   @ApiOkResponse({ type: RatingDto })
   async rate(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe()) id: string,
     @CurrentUser() user: JwtPayload,
     @Body() dto: CreateRatingDto,
     @Res({ passthrough: true }) res: Response,
@@ -155,7 +155,7 @@ export class DeliveriesController {
   @Roles(UserRole.CUSTOMER, UserRole.ADMIN)
   @ApiOperation({ summary: "This delivery's rating, or whether the order's customer can still rate it (#144)" })
   @ApiOkResponse({ type: DeliveryRatingStatusDto })
-  getRating(@Param('id') id: string, @CurrentUser() user: JwtPayload): Promise<DeliveryRatingStatusDto> {
+  getRating(@Param('id', new ParseUUIDPipe()) id: string, @CurrentUser() user: JwtPayload): Promise<DeliveryRatingStatusDto> {
     return this.ratings.getStatus(id, { userId: user.sub, role: user.role });
   }
 
@@ -166,7 +166,7 @@ export class DeliveriesController {
       'Includes `driver`: a customer-safe card (first name, photo, vehicle, plate) once a driver is assigned, null otherwise or when it cannot be composed (#140). Includes `driverPhone` for the order\'s customer only, while the delivery is active (#211); null otherwise.',
   })
   async getByOrderId(
-    @Param('orderId') orderId: string,
+    @Param('orderId', new ParseUUIDPipe()) orderId: string,
     @CurrentUser() user: JwtPayload,
     @Headers('authorization') authHeader: string,
   ) {
@@ -181,7 +181,7 @@ export class DeliveriesController {
   @Get(':id')
   @ApiOperation({ summary: 'Get a delivery by id (order owner, its restaurant owner, the assigned driver, or admin)' })
   getById(
-    @Param('id') id: string,
+    @Param('id', new ParseUUIDPipe()) id: string,
     @CurrentUser() user: JwtPayload,
     @Headers('authorization') authHeader: string,
   ) {
