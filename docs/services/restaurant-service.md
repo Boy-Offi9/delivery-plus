@@ -42,8 +42,21 @@ Published as `/api/admin/restaurants`:
 | `GET /admin/restaurants/:id` | `support.read` | The staff application view with its reviews, the row with the owner's name, the menu counts (`categories`, `availableItems`, from the public menu) and today's orders (order-service, Cairo day). |
 
 - Owners' names come from user-service's names-only internal route. A part whose service doesn't answer is null.
+- The contact phone is masked in every staff view (#317); `POST /admin/restaurants/:id/reveal` `{reason}` (`support.read`) returns it and records `pii.reveal`. The owner's own view keeps it.
 - `GET /internal/restaurants/by-owner/:ownerId` (SYSTEM, user-service only) links an owner account to its restaurants on the staff person page.
 - Needs `USER_SERVICE_URL` and `ORDER_SERVICE_URL`.
+
+## Staff actions (#215)
+Published as `/api/admin/restaurants/:id/...`. Each needs a `reason`, stages one audit event in the same transaction, tells the owner, and drops the cached copy so customers see the change at once. A repeat changes nothing and records nothing.
+
+| Route | Permission | Effect |
+| --- | --- | --- |
+| `POST :id/review` `{decision, note?, submittedAt, reason}` | `onboarding.review` | The #208 decision on that exact submission. |
+| `POST :id/review/undo` `{reason}` | `onboarding.review` | #318: the reviewer withdraws their own latest decision within 10 seconds: back to `SUBMITTED` and `CLOSED`, a `WITHDRAWN` history row (migration 007), the owner is told; `409 UndoWindowClosed` / `UndoNotAllowed`. |
+| `POST :id/suspend` `{reason}` | `ops.act` | Any status → `SUSPENDED`: gone from the public list and 404 by id for customers (owner decision, `docs/business/restaurant-availability.md`). |
+| `POST :id/reactivate` `{reason}` | `ops.act` | `SUSPENDED` → `CLOSED`; the owner opens it. |
+
+`POST /restaurants/:id/review` and the admin branch of `PATCH /restaurants/:id/status` stay for one release (deprecated), then go.
 
 ## Required env vars
 From `services/restaurant-service/src/config/app-config.ts`:

@@ -91,6 +91,9 @@ done
 - **Contact during a delivery (#211):** direct phone numbers for the pilot, shown only to the delivery's participants and only while it is active; masked calling can replace them later.
 - **Partial refunds (#219):** not in M4. Staff refunds are full refunds only; partial refunds come with the real payment gateway in M6 (#224).
 - **Finance read APIs (#220):** order-service owns `/admin/finance/*` and gets payment and ledger aggregates from payment- and delivery-service over internal routes (ADR 001). No money math in the admin app.
+- **Suspended restaurants (#215):** disappear from customers at once (left out of the list, 404 by id); `BUSY` and `CLOSED` stay visible. `docs/business/restaurant-availability.md`.
+- **Personal data for staff (#317):** masked by default; each reveal is its own call and is audited (`pii.reveal`).
+- **Undo in the review queues (#318):** a second, audited action within 10 seconds, never a delete.
 - **Search by phone or email (#217, #214):** a `POST .../search` with the value in the body, never in the URL or a log; exact match after normalising (E.164 phone, lowercased email).
 
 **Still needed, before the milestone shown**
@@ -173,19 +176,21 @@ _Snapshot of GitHub on 2026-10-22. Issue numbers without a prefix are in this re
 
 ### Production 3 · Admin console I: foundation & approvals
 
-0 of 9 closed.
+All 9 closed; milestone closed 2026-11-28.
 
 | Issue | Repo | Title | Depends on | State |
 | --- | --- | --- | --- | --- |
-| #212 | backend | feat: admin API conventions, permission guard and gateway routing | #202 | open |
-| #213 | backend | feat: audit-service with an append-only log of every staff action | #212 | open |
-| #214 | backend | feat: admin read APIs for users, drivers and restaurants | #212, #207, #208 | open |
-| #215 | backend | feat: admin actions for approvals, suspensions and session revocation | #212, #213, #206, #207, #208 | open |
-| #216 | backend | feat(auth): staff accounts, invitations and permission management | #202, #203, #212, #213 | open |
-| admin#1 | admin | chore: scaffold the admin app (Expo Router web, kit, i18n, Maestro, CI) | #212, #216 | open |
-| admin#2 | admin | feat: approval queues for drivers and restaurants | #214, #215, admin#1 | open |
-| admin#3 | admin | feat: people directory with suspend, reactivate and sign-out-everywhere | #214, #215, admin#1 | open |
-| admin#4 | admin | feat: staff management and the audit log viewer | #213, #216, admin#1 | open |
+| #212 | backend | feat: admin API conventions, permission guard and gateway routing | #202 | closed |
+| #213 | backend | feat: audit-service with an append-only log of every staff action | #212 | closed |
+| #214 | backend | feat: admin read APIs for users, drivers and restaurants | #212, #207, #208 | closed |
+| #215 | backend | feat: admin actions for approvals, suspensions and session revocation | #212, #213, #206, #207, #208 | closed |
+| #216 | backend | feat(auth): staff accounts, invitations and permission management | #202, #203, #212, #213 | closed |
+| admin#1 | admin | chore: scaffold the admin app (Expo Router web, kit, i18n, Maestro, CI) | #212, #216 | closed |
+| admin#2 | admin | feat: approval queues for drivers and restaurants | #214, #215, admin#1 | closed |
+| admin#3 | admin | feat: people directory with suspend, reactivate and sign-out-everywhere | #214, #215, admin#1 | closed |
+| admin#4 | admin | feat: staff management and the audit log viewer | #213, #216, admin#1 | closed |
+
+Found and closed on the way: #317 (masked personal data and audited reveals), #318 (Undo for review decisions), #321 (the admin app's own E2E origin, :8086), #323 and #327 (typed admin responses, checked against real ones in the E2E), #325 and #329 (two flaky tests), and customer-app#87 (the reactivation notice in Arabic).
 
 ### Production 4 · Admin console II: operations, support & finance views
 

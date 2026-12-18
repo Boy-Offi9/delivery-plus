@@ -29,6 +29,13 @@ export const SERVICE_DEFINITIONS = [
       { method: 'post', path: '/password/forgot', summary: 'Request a password reset code by SMS', auth: false, statusCode: 202 },
       { method: 'post', path: '/password/reset', summary: 'Reset the password using the SMS code; ends every session', auth: false, statusCode: 204 },
       { method: 'get', path: '/me', summary: 'Get the current authenticated user', auth: true, statusCode: 200 },
+      {
+        method: 'post',
+        path: '/staff/accept-invitation',
+        summary: 'Accept a staff invitation: set a password (12+ characters), name and phone (#216)',
+        auth: false,
+        statusCode: 201,
+      },
     ],
   },
   {
@@ -230,11 +237,330 @@ export type AdminRouteDefinition = {
    * it needs no reason and records no audit event.
    */
   readOnly?: boolean;
-  /** `paginated` is a PaginatedResult<T>; `object` a single resource. */
-  response: 'paginated' | 'object';
+  /** `paginated` is a PaginatedResult<T>; `object` a single resource; `array` a bare list (the staff list). */
+  response: 'paginated' | 'object' | 'array';
+  /**
+   * #323: the named schema (ADMIN_RESPONSE_SCHEMAS) of the success body, or of each item when paginated.
+   * Without it the contract can only say "an object".
+   */
+  responseSchema?: keyof typeof ADMIN_RESPONSE_SCHEMAS;
+  /** Path parameters that are not uuids, e.g. a document type. Every other `{name}` is a uuid. */
+  pathParameters?: Record<string, Record<string, unknown>>;
 };
 
+/** The staff permissions (shared STAFF_PERMISSIONS), for the admin contract's enums. */
+export const STAFF_PERMISSION_NAMES = [
+  'support.read',
+  'support.act',
+  'ops.read',
+  'ops.act',
+  'finance.read',
+  'finance.act',
+  'onboarding.review',
+  'users.manage',
+  'staff.manage',
+  'audit.read',
+] as const;
+
+const dateTime = { type: 'string', format: 'date-time' } as const;
+const nullableDateTime = { type: 'string', format: 'date-time', nullable: true } as const;
+const nullableDate = { type: 'string', format: 'date', nullable: true } as const;
+const nullableString = { type: 'string', nullable: true } as const;
+const uuid = { type: 'string', format: 'uuid' } as const;
+/**
+ * Every property is required (a missing value is null, never absent, unless listed in `optional`), and
+ * nothing else may appear: a field added in code but not here, such as unmasked personal data, fails the
+ * contract check in the backend E2E instead of reaching the console unnoticed.
+ */
+const record = (properties: Record<string, unknown>, extra: { optional?: readonly string[]; nullable?: boolean; description?: string } = {}) => ({
+  type: 'object',
+  ...(extra.description ? { description: extra.description } : {}),
+  ...(extra.nullable ? { nullable: true } : {}),
+  required: Object.keys(properties).filter((name) => !extra.optional?.includes(name)),
+  properties,
+  additionalProperties: false,
+});
+
+const DRIVER_DOCUMENT_TYPE = { type: 'string', enum: ['national-id-front', 'national-id-back', 'driving-licence', 'vehicle-licence', 'selfie'] } as const;
+const DOCUMENT_CONTENT_TYPE = { type: 'string', enum: ['image/jpeg', 'image/png', 'application/pdf'] } as const;
+const DRIVER_STATUS = { type: 'string', enum: ['OFFLINE', 'AVAILABLE', 'BUSY', 'SUSPENDED'] } as const;
+const RESTAURANT_STATUS = { type: 'string', enum: ['OPEN', 'CLOSED', 'BUSY', 'SUSPENDED'] } as const;
+const RESTAURANT_APPROVAL_STATUS = { type: 'string', enum: ['DRAFT', 'SUBMITTED', 'APPROVED', 'REJECTED'] } as const;
+const restaurantLastReview = record(
+  { decision: { type: 'string', enum: ['APPROVED', 'REJECTED', 'WITHDRAWN'] }, note: nullableString, reviewedAt: dateTime },
+  { nullable: true, description: 'The latest decision, or null before the first one.' },
+);
+
+/** #323: the person fields of the staff directory, shared by the row and the page. */
+const STAFF_USER_FIELDS = {
+  id: uuid,
+  fullName: nullableString,
+  email: { type: 'string', description: 'Masked (#317), or empty when the account has none; reveal it with POST /api/admin/users/{id}/reveal.' },
+  phone: { ...nullableString, description: 'Masked (#317).' },
+  phoneVerified: { type: 'boolean' },
+  avatarUrl: nullableString,
+  role: { type: 'string', enum: ['CUSTOMER', 'RESTAURANT_OWNER', 'DRIVER', 'ADMIN', 'SYSTEM', null], nullable: true, description: "Null when auth-service doesn't answer." },
+  status: { type: 'string', enum: ['ACTIVE', 'SUSPENDED', null], nullable: true },
+  emailVerified: { type: 'boolean', nullable: true },
+  suspendedAt: nullableDateTime,
+  suspendedReason: nullableString,
+  lastLoginAt: nullableDateTime,
+  createdAt: dateTime,
+} as const;
+
+/**
+ * #323: the response bodies of the admin routes, named in `components.schemas` of docs/openapi/admin.json.
+ * They mirror the services' view types (driver-service AdminDriversService, restaurant-service
+ * AdminRestaurantsService, ...); the backend E2E validates real responses against them, so a drift fails CI.
+ */
+export const ADMIN_RESPONSE_SCHEMAS = {
+  StaffDriverRow: record(
+    {
+      id: uuid,
+      userId: uuid,
+      fullName: { ...nullableString, description: "Null when user-service doesn't answer." },
+      vehicleType: { type: 'string' },
+      licensePlate: { type: 'string' },
+      status: DRIVER_STATUS,
+      verificationStatus: { type: 'string', enum: ['PENDING', 'VERIFIED', 'REJECTED'] },
+      submittedAt: nullableDateTime,
+      verifiedAt: nullableDateTime,
+      drivingLicenceExpiresOn: nullableDate,
+      vehicleLicenceExpiresOn: nullableDate,
+      createdAt: dateTime,
+    },
+    { description: 'One driver in the staff lists and the review queue (#214).' },
+  ),
+  StaffDriverApplication: record(
+    {
+      driverId: uuid,
+      status: { type: 'string', enum: ['DRAFT', 'SUBMITTED', 'VERIFIED', 'REJECTED'] },
+      submittedAt: nullableDateTime,
+      verificationNote: nullableString,
+      lastReview: record(
+        { decision: { type: 'string', enum: ['VERIFIED', 'REJECTED', 'WITHDRAWN'] }, note: nullableString, reviewedAt: dateTime },
+        { nullable: true, description: 'The latest decision, or null before the first one.' },
+      ),
+      nationalIdLast4: nullableString,
+      drivingLicenceExpiresOn: nullableDate,
+      vehicleLicenceExpiresOn: nullableDate,
+      documents: {
+        type: 'array',
+        description: 'The current version of each uploaded document. Read one with POST /api/admin/drivers/{id}/documents/{type}/read-url.',
+        items: record({ type: DRIVER_DOCUMENT_TYPE, version: { type: 'integer' }, contentType: DOCUMENT_CONTENT_TYPE, sizeBytes: { type: 'integer' }, uploadedAt: dateTime }),
+      },
+      missingDocuments: { type: 'array', items: DRIVER_DOCUMENT_TYPE },
+      canSubmit: { type: 'boolean' },
+      expiringLicences: {
+        type: 'array',
+        description: 'Licences valid today that expire within 14 days (Cairo), soonest first.',
+        items: record({ field: { type: 'string', enum: ['drivingLicenceExpiresOn', 'vehicleLicenceExpiresOn'] }, expiresOn: { type: 'string', format: 'date' } }),
+      },
+      reviews: {
+        type: 'array',
+        description: 'Every decision, newest first, with the document versions it looked at.',
+        items: record({
+          id: uuid,
+          decision: { type: 'string', enum: ['VERIFIED', 'REJECTED', 'WITHDRAWN'] },
+          note: nullableString,
+          reviewedAt: dateTime,
+          reviewerUserId: { type: 'string' },
+          applicationSubmittedAt: nullableDateTime,
+          documents: { type: 'array', items: record({ type: DRIVER_DOCUMENT_TYPE, version: { type: 'integer' } }) },
+        }),
+      },
+    },
+    { description: "The driver's application as staff see it (#207, #214)." },
+  ),
+  StaffDriverDetail: record(
+    {
+      driver: { $ref: '#/components/schemas/StaffDriverRow' },
+      application: { $ref: '#/components/schemas/StaffDriverApplication' },
+      summary: record(
+        {
+          earnings: record({
+            currency: { type: 'string', enum: ['EGP'] },
+            pending: { type: 'string', description: 'Decimal string.' },
+            available: { type: 'string', description: 'Decimal string.' },
+            balance: { type: 'string', description: 'Decimal string.' },
+          }),
+          rating: record({ average: { type: 'number', nullable: true }, count: { type: 'integer' } }),
+        },
+        { nullable: true, description: "Ledger balance and rating from delivery-service; null when it doesn't answer." },
+      ),
+    },
+    { description: 'The staff driver page (#214).' },
+  ),
+  DriverDocumentReadUrl: record(
+    {
+      type: DRIVER_DOCUMENT_TYPE,
+      version: { type: 'integer' },
+      contentType: DOCUMENT_CONTENT_TYPE,
+      url: { type: 'string', description: 'Valid for expiresIn seconds. Never store or log it.' },
+      expiresIn: { type: 'integer', description: 'Seconds.' },
+    },
+    { description: 'A short-lived URL to one document (#207, #323); the read is recorded.' },
+  ),
+  DriverReviewUndoResult: record({ driverId: uuid, undone: { type: 'boolean', description: 'False when there was nothing to undo.' } }),
+  DriverActionResult: record(
+    {
+      driver: record({ id: uuid, status: DRIVER_STATUS, suspensionRequestedAt: { ...nullableDateTime, description: 'Set while a driver on a delivery waits to be suspended.' } }),
+      changed: { type: 'boolean', description: 'False when the driver was already in that state.' },
+    },
+    { description: 'The result of a suspend or reactivate (#215).' },
+  ),
+  StaffRestaurantRow: record(
+    {
+      id: uuid,
+      name: { type: 'string' },
+      ownerId: uuid,
+      ownerName: { ...nullableString, description: "Null when user-service doesn't answer." },
+      status: RESTAURANT_STATUS,
+      approvalStatus: RESTAURANT_APPROVAL_STATUS,
+      address: { type: 'string' },
+      latitude: { type: 'number', nullable: true },
+      longitude: { type: 'number', nullable: true },
+      deliveryRadiusKm: { ...nullableString, description: "This restaurant's own radius in km as a decimal string; null uses the platform default." },
+      contactPhone: { ...nullableString, description: 'Masked (#317); reveal it with POST /api/admin/restaurants/{id}/reveal.' },
+      submittedAt: nullableDateTime,
+      approvedAt: nullableDateTime,
+      createdAt: dateTime,
+    },
+    { description: 'One restaurant in the staff lists and the review queue (#214).' },
+  ),
+  StaffRestaurantApplication: record(
+    {
+      id: uuid,
+      name: { type: 'string' },
+      description: nullableString,
+      coverImageUrl: nullableString,
+      logoUrl: nullableString,
+      address: { type: 'string' },
+      latitude: { type: 'number', nullable: true },
+      longitude: { type: 'number', nullable: true },
+      deliveryRadiusKm: { type: 'number', description: 'The radius in effect, in km.' },
+      status: RESTAURANT_STATUS,
+      approvalStatus: RESTAURANT_APPROVAL_STATUS,
+      cuisineTags: { type: 'array', items: { type: 'string' } },
+      submittedAt: nullableDateTime,
+      approvedAt: nullableDateTime,
+      approvalNote: nullableString,
+      legalName: nullableString,
+      commercialRegistrationNumber: nullableString,
+      taxCardNumber: nullableString,
+      contactPhone: { ...nullableString, description: 'Masked (#317).' },
+      lastReview: restaurantLastReview,
+      ownerId: uuid,
+      reviews: {
+        type: 'array',
+        description: 'Every decision, newest first.',
+        items: record({
+          id: uuid,
+          decision: { type: 'string', enum: ['APPROVED', 'REJECTED', 'WITHDRAWN'] },
+          note: nullableString,
+          reviewerUserId: { type: 'string' },
+          applicationSubmittedAt: nullableDateTime,
+          reviewedAt: dateTime,
+        }),
+      },
+    },
+    { description: "The restaurant's application as staff see it (#208, #214)." },
+  ),
+  StaffRestaurantDetail: record(
+    {
+      restaurant: { $ref: '#/components/schemas/StaffRestaurantRow' },
+      application: { $ref: '#/components/schemas/StaffRestaurantApplication' },
+      menu: record(
+        { categories: { type: 'integer' }, availableItems: { type: 'integer' } },
+        { nullable: true, description: "Counts from the public menu; null when menu-service doesn't answer." },
+      ),
+      ordersToday: { type: 'integer', nullable: true, description: "Orders since midnight Cairo time; null when order-service doesn't answer." },
+    },
+    { description: 'The staff restaurant page (#214).' },
+  ),
+  StaffRestaurantSearchResult: record({ items: { type: 'array', items: { $ref: '#/components/schemas/StaffRestaurantRow' } } }),
+  RestaurantReviewUndoResult: record({ restaurantId: uuid, undone: { type: 'boolean', description: 'False when there was nothing to undo.' } }),
+  RestaurantActionResult: record(
+    { restaurant: record({ id: uuid, status: RESTAURANT_STATUS }), changed: { type: 'boolean', description: 'False when the restaurant was already in that state.' } },
+    { description: 'The result of a suspend or reactivate (#215).' },
+  ),
+  StaffUserView: record(
+    STAFF_USER_FIELDS,
+    { description: 'One person in the staff directory (#214): profile and account, personal data masked.' },
+  ),
+  StaffUserSearchResult: record({ items: { type: 'array', items: { $ref: '#/components/schemas/StaffUserView' } } }),
+  StaffUserDetail: record(
+    {
+      ...STAFF_USER_FIELDS,
+      hasAddress: { type: 'boolean', description: 'Whether there is an address to reveal; never the address itself.' },
+      auditTrail: record({ targetType: { type: 'string', enum: ['USER'] }, targetId: uuid }, { description: 'Query GET /api/admin/audit with these.' }),
+      linked: record({
+        driverId: { ...nullableString, description: "The driver record of a DRIVER account, null when there is none, or 'unavailable'." },
+        restaurantIds: {
+          description: "The restaurants of a RESTAURANT_OWNER account, or 'unavailable'.",
+          oneOf: [{ type: 'array', items: uuid }, { type: 'string', enum: ['unavailable'] }],
+        },
+      }),
+    },
+    { description: 'The staff person page (#214, #317).' },
+  ),
+  AccountActionResult: record(
+    {
+      userId: uuid,
+      status: { type: 'string', enum: ['ACTIVE', 'SUSPENDED'] },
+      sessionsRevoked: { type: 'integer' },
+      changed: { type: 'boolean', description: 'False when the account was already in that state.' },
+    },
+    { description: 'The result of suspend, reactivate or sign out everywhere (#215).' },
+  ),
+  StaffMember: record(
+    {
+      id: uuid,
+      email: { type: 'string' },
+      status: { type: 'string', enum: ['ACTIVE', 'SUSPENDED'], description: 'SUSPENDED is a disabled staff member.' },
+      permissions: { type: 'array', items: { type: 'string', enum: [...STAFF_PERMISSION_NAMES] } },
+      lastLoginAt: nullableDateTime,
+      createdAt: dateTime,
+    },
+    { description: 'One staff member (#216): never hashes, tokens or lockout counters.' },
+  ),
+  StaffRoleTemplates: record(
+    Object.fromEntries(
+      ['support', 'operations', 'finance', 'onboarding', 'superAdmin'].map((name) => [name, { type: 'array', items: { type: 'string', enum: [...STAFF_PERMISSION_NAMES] } }]),
+    ),
+    { description: 'Permission sets the staff page offers when inviting (#216). A staff member holds permissions, never a role.' },
+  ),
+  StaffInvitation: record(
+    { id: uuid, email: { type: 'string' }, permissions: { type: 'array', items: { type: 'string', enum: [...STAFF_PERMISSION_NAMES] } }, expiresAt: dateTime },
+    { description: 'An invitation sent by email (#216); the token is only in the email.' },
+  ),
+  AuditEvent: record(
+    {
+      id: uuid,
+      actorId: { type: 'string' },
+      actorEmail: nullableString,
+      permission: { type: 'string', description: 'The permission the action was allowed by.' },
+      action: { type: 'string', example: 'driver.approve' },
+      targetType: { type: 'string', example: 'DRIVER' },
+      targetId: { type: 'string' },
+      reason: { type: 'string' },
+      before: { type: 'object', nullable: true, additionalProperties: true, description: 'Changed fields before, personal data redacted.' },
+      after: { type: 'object', nullable: true, additionalProperties: true, description: 'Changed fields after, personal data redacted.' },
+      service: { type: 'string' },
+      correlationId: { type: 'string' },
+      occurredAt: dateTime,
+      recordedAt: dateTime,
+    },
+    { description: 'One staff action in the append-only audit log (#213).' },
+  ),
+  RevealedField: record(
+    { field: { type: 'string' }, value: { ...nullableString, description: 'The unmasked value, or null when there is none. Never store or log it.' } },
+    { description: 'One revealed personal field (#317), recorded as a pii.reveal audit event.' },
+  ),
+} as const;
+
 /** Page pagination shared by every admin list route (ADR 002: limit capped at 100). */
+
 export const ADMIN_PAGE_QUERY: readonly AdminQueryParameter[] = [
   { name: 'page', description: 'Page number, starting at 1.', schema: { type: 'integer', minimum: 1, default: 1 } },
   { name: 'limit', description: 'Page size, at most 100.', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 } },
@@ -270,6 +596,22 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
           { name: 'sort', description: 'Order by creation time.', schema: { type: 'string', enum: ['createdAt:asc', 'createdAt:desc'], default: 'createdAt:desc' } },
         ],
       },
+      {
+        method: 'get',
+        path: '{id}/timeline',
+        summary: "An order's Order 360 timeline (staff with support.read, #217)",
+        permissions: ['support.read'],
+        statusCode: 200,
+        response: 'object',
+      },
+      {
+        method: 'get',
+        path: '{id}',
+        summary: 'The full staff view of one order: items, fee split, drop-off, payment line (staff with support.read, #217)',
+        permissions: ['support.read'],
+        statusCode: 200,
+        response: 'object',
+      },
     ],
   },
   {
@@ -283,6 +625,7 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
         permissions: ['support.read'],
         statusCode: 200,
         response: 'paginated',
+        responseSchema: 'StaffUserView',
         query: [
           ...ADMIN_PAGE_QUERY,
           { name: 'role', description: 'Account role.', schema: { type: 'string', enum: ['CUSTOMER', 'DRIVER', 'RESTAURANT_OWNER', 'ADMIN'] } },
@@ -305,6 +648,7 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
         permissions: ['support.read'],
         statusCode: 200,
         response: 'object',
+        responseSchema: 'StaffUserSearchResult',
         readOnly: true,
         requestBody: {
           type: 'object',
@@ -319,6 +663,25 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
         permissions: ['support.read'],
         statusCode: 200,
         response: 'object',
+        responseSchema: 'StaffUserDetail',
+      },
+      {
+        method: 'post',
+        path: '/{id}/reveal',
+        summary: "Reveal one of a person's masked values; audited as pii.reveal (staff with support.read)",
+        permissions: ['support.read'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'RevealedField',
+        auditAction: 'pii.reveal',
+        requestBody: {
+          type: 'object',
+          required: ['field', 'reason'],
+          properties: {
+            field: { type: 'string', enum: ['phone', 'email', 'address'] },
+            reason: { type: 'string', minLength: 3, maxLength: 300, description: 'Why, for the audit log.' },
+          },
+        },
       },
     ],
   },
@@ -333,6 +696,7 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
         permissions: ['support.read'],
         statusCode: 200,
         response: 'paginated',
+        responseSchema: 'StaffDriverRow',
         query: [
           ...ADMIN_PAGE_QUERY,
           { name: 'status', description: 'Work status.', schema: { type: 'string', enum: ['OFFLINE', 'AVAILABLE', 'BUSY', 'SUSPENDED'] } },
@@ -352,6 +716,7 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
         permissions: ['onboarding.review'],
         statusCode: 200,
         response: 'paginated',
+        responseSchema: 'StaffDriverRow',
         query: [...ADMIN_PAGE_QUERY],
       },
       {
@@ -361,6 +726,87 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
         permissions: ['support.read'],
         statusCode: 200,
         response: 'object',
+        responseSchema: 'StaffDriverDetail',
+      },
+      {
+        method: 'post',
+        path: '/{id}/documents/{type}/read-url',
+        summary: "A 5-minute URL to view one of the driver's documents; every read is recorded (staff with onboarding.review)",
+        permissions: ['onboarding.review'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'DriverDocumentReadUrl',
+        readOnly: true,
+        pathParameters: { type: { type: 'string', enum: ['national-id-front', 'national-id-back', 'driving-licence', 'vehicle-licence', 'selfie'] } },
+      },
+      {
+        method: 'post',
+        path: '/{id}/review',
+        summary: "Approve or reject the driver's submitted application (staff with onboarding.review)",
+        permissions: ['onboarding.review'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'StaffDriverApplication',
+        auditAction: 'driver.approve',
+        requestBody: {
+          type: 'object',
+          required: ['reason', 'decision', 'submittedAt'],
+          properties: {
+            decision: { type: 'string', enum: ['VERIFIED', 'REJECTED'] },
+            note: { type: 'string', maxLength: 300, description: 'Shown to the person; required to reject.' },
+            submittedAt: { type: 'string', format: 'date-time', description: 'The submission the reviewer looked at.' },
+            reason: { type: 'string', minLength: 3, maxLength: 500, description: 'Why, for the audit log. Never shown to the person.' },
+          },
+        },
+      },
+      {
+        method: 'post',
+        path: '/{id}/suspend',
+        summary: "Suspend a driver; one on a delivery finishes it first (staff with ops.act)",
+        permissions: ['ops.act'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'DriverActionResult',
+        auditAction: 'driver.suspend',
+        requestBody: {
+          type: 'object',
+          required: ['reason'],
+          properties: {
+            reason: { type: 'string', minLength: 3, maxLength: 500, description: 'Why, for the audit log. Never shown to the person.' },
+          },
+        },
+      },
+      {
+        method: 'post',
+        path: '/{id}/reactivate',
+        summary: "Reactivate a suspended driver, or withdraw a pending suspension (staff with ops.act)",
+        permissions: ['ops.act'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'DriverActionResult',
+        auditAction: 'driver.reactivate',
+        requestBody: {
+          type: 'object',
+          required: ['reason'],
+          properties: {
+            reason: { type: 'string', minLength: 3, maxLength: 500, description: 'Why, for the audit log. Never shown to the person.' },
+          },
+        },
+      },
+      {
+        method: 'post',
+        path: '/{id}/review/undo',
+        summary: "Undo your own review decision within 10 seconds; the driver is told (staff with onboarding.review)",
+        permissions: ['onboarding.review'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'DriverReviewUndoResult',
+        auditAction: 'driver.review_undo',
+        requestBody: {
+          type: 'object',
+          required: ['reason'],
+          properties: { reason: { type: 'string', minLength: 3, maxLength: 500, description: 'Why, for the audit log.' } },
+        },
       },
     ],
   },
@@ -375,6 +821,7 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
         permissions: ['support.read'],
         statusCode: 200,
         response: 'paginated',
+        responseSchema: 'StaffRestaurantRow',
         query: [
           ...ADMIN_PAGE_QUERY,
           { name: 'approvalStatus', description: 'Application status.', schema: { type: 'string', enum: ['DRAFT', 'SUBMITTED', 'APPROVED', 'REJECTED'] } },
@@ -392,6 +839,7 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
         permissions: ['onboarding.review'],
         statusCode: 200,
         response: 'paginated',
+        responseSchema: 'StaffRestaurantRow',
         query: [...ADMIN_PAGE_QUERY],
       },
       {
@@ -401,6 +849,7 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
         permissions: ['support.read'],
         statusCode: 200,
         response: 'object',
+        responseSchema: 'StaffRestaurantSearchResult',
         readOnly: true,
         requestBody: { type: 'object', required: ['phone'], properties: { phone: { type: 'string', example: '01012345678' } } },
       },
@@ -411,6 +860,216 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
         permissions: ['support.read'],
         statusCode: 200,
         response: 'object',
+        responseSchema: 'StaffRestaurantDetail',
+      },
+      {
+        method: 'post',
+        path: '/{id}/review',
+        summary: "Approve or reject the restaurant's submitted application (staff with onboarding.review)",
+        permissions: ['onboarding.review'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'StaffRestaurantApplication',
+        auditAction: 'restaurant.approve',
+        requestBody: {
+          type: 'object',
+          required: ['reason', 'decision', 'submittedAt'],
+          properties: {
+            decision: { type: 'string', enum: ['APPROVED', 'REJECTED'] },
+            note: { type: 'string', maxLength: 300, description: 'Shown to the person; required to reject.' },
+            submittedAt: { type: 'string', format: 'date-time', description: 'The submission the reviewer looked at.' },
+            reason: { type: 'string', minLength: 3, maxLength: 500, description: 'Why, for the audit log. Never shown to the person.' },
+          },
+        },
+      },
+      {
+        method: 'post',
+        path: '/{id}/suspend',
+        summary: "Suspend a restaurant: it disappears from customers at once (staff with ops.act)",
+        permissions: ['ops.act'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'RestaurantActionResult',
+        auditAction: 'restaurant.suspend',
+        requestBody: {
+          type: 'object',
+          required: ['reason'],
+          properties: {
+            reason: { type: 'string', minLength: 3, maxLength: 500, description: 'Why, for the audit log. Never shown to the person.' },
+          },
+        },
+      },
+      {
+        method: 'post',
+        path: '/{id}/reactivate',
+        summary: "Lift a suspension; the restaurant comes back CLOSED (staff with ops.act)",
+        permissions: ['ops.act'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'RestaurantActionResult',
+        auditAction: 'restaurant.reactivate',
+        requestBody: {
+          type: 'object',
+          required: ['reason'],
+          properties: {
+            reason: { type: 'string', minLength: 3, maxLength: 500, description: 'Why, for the audit log. Never shown to the person.' },
+          },
+        },
+      },
+      {
+        method: 'post',
+        path: '/{id}/reveal',
+        summary: "Reveal a restaurant's masked contact phone; audited as pii.reveal (staff with support.read)",
+        permissions: ['support.read'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'RevealedField',
+        auditAction: 'pii.reveal',
+        requestBody: {
+          type: 'object',
+          required: ['reason'],
+          properties: {
+            reason: { type: 'string', minLength: 3, maxLength: 300, description: 'Why, for the audit log.' },
+          },
+        },
+      },
+      {
+        method: 'post',
+        path: '/{id}/review/undo',
+        summary: "Undo your own review decision within 10 seconds; the owner is told (staff with onboarding.review)",
+        permissions: ['onboarding.review'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'RestaurantReviewUndoResult',
+        auditAction: 'restaurant.review_undo',
+        requestBody: {
+          type: 'object',
+          required: ['reason'],
+          properties: { reason: { type: 'string', minLength: 3, maxLength: 500, description: 'Why, for the audit log.' } },
+        },
+      },
+    ],
+  },
+  {
+    service: 'auth',
+    publicPrefix: '/api/admin/auth',
+    routes: [
+      {
+        method: 'post',
+        path: '/users/{id}/suspend',
+        summary: "Suspend an account and end its sessions (staff with users.manage)",
+        permissions: ['users.manage'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'AccountActionResult',
+        auditAction: 'user.suspend',
+        requestBody: {
+          type: 'object',
+          required: ['reason'],
+          properties: {
+            reason: { type: 'string', minLength: 3, maxLength: 500, description: 'Why, for the audit log. Never shown to the person.' },
+          },
+        },
+      },
+      {
+        method: 'post',
+        path: '/users/{id}/reactivate',
+        summary: "Reactivate a suspended account (staff with users.manage)",
+        permissions: ['users.manage'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'AccountActionResult',
+        auditAction: 'user.reactivate',
+        requestBody: {
+          type: 'object',
+          required: ['reason'],
+          properties: {
+            reason: { type: 'string', minLength: 3, maxLength: 500, description: 'Why, for the audit log. Never shown to the person.' },
+          },
+        },
+      },
+      {
+        method: 'post',
+        path: '/users/{id}/revoke-sessions',
+        summary: "Sign the person out everywhere (staff with users.manage)",
+        permissions: ['users.manage'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'AccountActionResult',
+        auditAction: 'user.revoke_sessions',
+        requestBody: {
+          type: 'object',
+          required: ['reason'],
+          properties: {
+            reason: { type: 'string', minLength: 3, maxLength: 500, description: 'Why, for the audit log. Never shown to the person.' },
+          },
+        },
+      },
+      {
+        method: 'get',
+        path: '/staff',
+        summary: 'List staff with their permissions and status (staff with staff.manage)',
+        permissions: ['staff.manage'],
+        statusCode: 200,
+        response: 'array',
+        responseSchema: 'StaffMember',
+      },
+      {
+        method: 'get',
+        path: '/staff/role-templates',
+        summary: 'The permission sets offered as roles (staff with staff.manage)',
+        permissions: ['staff.manage'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'StaffRoleTemplates',
+      },
+      {
+        method: 'post',
+        path: '/staff/invitations',
+        summary: 'Invite someone by email with a set of permissions; the link works once, 48 h (staff with staff.manage)',
+        permissions: ['staff.manage'],
+        statusCode: 201,
+        response: 'object',
+        responseSchema: 'StaffInvitation',
+        auditAction: 'staff.invite',
+        requestBody: {
+          type: 'object',
+          required: ['email', 'permissions', 'reason'],
+          properties: { email: { type: 'string', format: 'email' }, permissions: { type: 'array', minItems: 1, items: { type: 'string', enum: [...STAFF_PERMISSION_NAMES] } }, reason: { type: 'string', minLength: 3, maxLength: 300, description: 'Why, for the audit log.' } },
+        },
+      },
+      {
+        method: 'patch',
+        path: '/staff/{id}/permissions',
+        summary: "Replace a staff member's permissions; applies at their next refresh (staff with staff.manage)",
+        permissions: ['staff.manage'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'StaffMember',
+        auditAction: 'staff.permissions_change',
+        requestBody: { type: 'object', required: ['permissions', 'reason'], properties: { permissions: { type: 'array', minItems: 1, items: { type: 'string', enum: [...STAFF_PERMISSION_NAMES] } }, reason: { type: 'string', minLength: 3, maxLength: 300, description: 'Why, for the audit log.' } } },
+      },
+      {
+        method: 'post',
+        path: '/staff/{id}/disable',
+        summary: 'Disable a staff account and end its sessions (staff with staff.manage)',
+        permissions: ['staff.manage'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'StaffMember',
+        auditAction: 'staff.disable',
+        requestBody: { type: 'object', required: ['reason'], properties: { reason: { type: 'string', minLength: 3, maxLength: 300, description: 'Why, for the audit log.' } } },
+      },
+      {
+        method: 'post',
+        path: '/staff/{id}/enable',
+        summary: 'Enable a disabled staff account (staff with staff.manage)',
+        permissions: ['staff.manage'],
+        statusCode: 200,
+        response: 'object',
+        responseSchema: 'StaffMember',
+        auditAction: 'staff.enable',
+        requestBody: { type: 'object', required: ['reason'], properties: { reason: { type: 'string', minLength: 3, maxLength: 300, description: 'Why, for the audit log.' } } },
       },
     ],
   },
@@ -425,6 +1084,7 @@ export const ADMIN_SERVICE_DEFINITIONS: readonly {
         permissions: ['audit.read'],
         statusCode: 200,
         response: 'paginated',
+        responseSchema: 'AuditEvent',
         query: [
           { name: 'page', description: 'Page number, starting at 1.', schema: { type: 'integer', minimum: 1, default: 1 } },
           { name: 'limit', description: 'Page size, at most 100.', schema: { type: 'integer', minimum: 1, maximum: 100, default: 50 } },
@@ -2002,6 +2662,7 @@ export function generateAdminOpenApiDocument() {
             message: { type: 'string' },
           },
         },
+        ...(ADMIN_RESPONSE_SCHEMAS as Record<string, unknown>),
       },
     },
   };
@@ -2015,7 +2676,7 @@ export function generateAdminOpenApiDocument() {
         name,
         in: 'path',
         required: true,
-        schema: { type: 'string', format: 'uuid' },
+        schema: route.pathParameters?.[name] ?? { type: 'string', format: 'uuid' },
       }));
       const queryParameters = (route.query ?? []).map(({ name, description, schema }) => ({
         name,
@@ -2024,20 +2685,23 @@ export function generateAdminOpenApiDocument() {
         description,
         schema,
       }));
+      const bodySchema = route.responseSchema ? { $ref: `#/components/schemas/${route.responseSchema}` } : { type: 'object' };
       const okSchema =
         route.response === 'paginated'
           ? {
               type: 'object',
               required: ['items', 'page', 'limit', 'total', 'totalPages'],
               properties: {
-                items: { type: 'array', items: { type: 'object' } },
+                items: { type: 'array', items: bodySchema },
                 page: { type: 'integer' },
                 limit: { type: 'integer' },
                 total: { type: 'integer' },
                 totalPages: { type: 'integer' },
               },
             }
-          : { type: 'object' };
+          : route.response === 'array'
+            ? { type: 'array', items: bodySchema }
+            : bodySchema;
 
       const operation: Record<string, any> = {
         summary: route.summary,
@@ -2049,7 +2713,7 @@ export function generateAdminOpenApiDocument() {
         parameters: [...pathParameters, ...queryParameters],
         responses: {
           [String(route.statusCode)]: {
-            description: route.response === 'paginated' ? 'A PaginatedResult<T>' : 'The resource',
+            description: route.response === 'paginated' ? 'A PaginatedResult<T>' : route.response === 'array' ? 'A list' : 'The resource',
             content: { 'application/json': { schema: okSchema } },
           },
           '400': { description: 'Invalid parameters or body', content: { 'application/json': { schema: { $ref: '#/components/schemas/ErrorResponse' } } } },

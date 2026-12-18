@@ -1,4 +1,7 @@
 import axios from 'axios';
+import Ajv from 'ajv';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { createHmac } from 'node:crypto';
 import { Redis } from 'ioredis';
 import { uploadImage } from './lib/gateway-seed';
@@ -35,6 +38,29 @@ const SYSTEM_JWT_SECRET = process.env.SYSTEM_JWT_SECRET || 'local-system-jwt-dev
 // mostly through direct, synchronous HTTP calls (see payments.service.ts's
 // completeSideEffects and deliveries.service.ts), not only through Kafka, so
 // this polls with a short timeout instead of trusting a fixed sleep().
+
+/**
+ * #323: the staff console builds on docs/openapi/admin.json, so the admin responses this run fetches are
+ * checked against it. A field added, renamed or left out in code without the contract fails here.
+ */
+const adminContract = (() => {
+  const doc = JSON.parse(readFileSync(resolve(__dirname, '..', 'docs', 'openapi', 'admin.json'), 'utf8'));
+  const ajv = new Ajv({ strict: false, validateFormats: false, allErrors: true });
+  ajv.addSchema({ components: doc.components }, 'admin');
+  return ajv;
+})();
+
+function matchesAdminContract<T>(schema: string, data: T, what: string): T {
+  const validate = adminContract.getSchema(`admin#/components/schemas/${schema}`);
+  if (!validate) throw new Error(`No ${schema} schema in docs/openapi/admin.json`);
+  if (!validate(data)) throw new Error(`${what} does not match ${schema} in docs/openapi/admin.json: ${adminContract.errorsText(validate.errors)}`);
+  return data;
+}
+
+function matchesAdminPage<T>(schema: string, page: { items: T[] }, what: string): { items: T[] } {
+  page.items.forEach((item, index) => matchesAdminContract(schema, item, `${what} item ${index}`));
+  return page;
+}
 
 async function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -431,6 +457,72 @@ async function assertAccountSuspension() {
  * Verification email (#203): register → the test sender's email in Redis carries a 6-digit code →
  * a wrong code is refused → the right one verifies → login works. Resending within a minute is 429.
  */
+/**
+ * #216: invite → accept → sign in. The test email sender keeps the invitation in Redis; the new staff
+ * member's token carries exactly the invited permissions, and a permission change shows at the next refresh.
+ */
+async function assertStaffInvitation() {
+  await clearRateLimits();
+  const bearer = (token: string) => ({ headers: { Authorization: `Bearer ${token}` } });
+  const claimsOf = (token: string) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+  const admin = bearer((await axios.post(`${API_URL}/api/auth/login`, { email: ADMIN_EMAIL, password: ADMIN_PASSWORD })).data.accessToken);
+  const email = `e2e.staff.${Date.now()}@example.com`;
+
+  const invitation = matchesAdminContract(
+    'StaffInvitation',
+    (await axios.post(`${API_URL}/api/admin/auth/staff/invitations`, { email, permissions: ['support.read', 'ops.read'], reason: 'E2E: new support agent' }, admin)).data,
+    'The invitation',
+  );
+  const redis = new Redis(REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: 2 });
+  await redis.connect();
+  const mail = JSON.parse((await redis.get(`test:email:${email}`).finally(() => redis.disconnect())) ?? '{}') as { text?: string };
+  const token = new URL(mail.text?.match(/https?:\/\/\S+/)?.[0] ?? 'http://x').searchParams.get('token') ?? '';
+
+  const tooShort = await outcomeOf(
+    axios.post(`${API_URL}/api/auth/staff/accept-invitation`, { token, password: 'short-pass', fullName: 'E2E Staff', phone: '01012345678' }),
+  );
+  const password = 'E2E-staff-passw0rd!';
+  await axios.post(`${API_URL}/api/auth/staff/accept-invitation`, { token, password, fullName: 'E2E Staff', phone: '01012345678' });
+  const reused = await outcomeOf(axios.post(`${API_URL}/api/auth/staff/accept-invitation`, { token, password, fullName: 'E2E Staff', phone: '01012345678' }));
+  const login = (await axios.post(`${API_URL}/api/auth/login`, { email, password, appId: 'admin' })).data;
+  const claims = claimsOf(login.accessToken);
+  const forbidden = await outcomeOf(axios.get(`${API_URL}/api/admin/audit`, bearer(login.accessToken)));
+
+  matchesAdminContract(
+    'StaffMember',
+    (await axios.patch(`${API_URL}/api/admin/auth/staff/${claims.sub}/permissions`, { permissions: ['support.read', 'audit.read'], reason: 'E2E: needs the audit log' }, admin)).data,
+    'The permission change',
+  );
+  const refreshed = (await axios.post(`${API_URL}/api/auth/refresh`, { refreshToken: login.refreshToken })).data;
+  matchesAdminContract('StaffMember', (await axios.post(`${API_URL}/api/admin/auth/staff/${claims.sub}/disable`, { reason: 'E2E: done' }, admin)).data, 'The disable');
+  const afterDisable = await outcomeOf(axios.post(`${API_URL}/api/auth/login`, { email, password }));
+
+  const got = {
+    invited: invitation.permissions.join(','),
+    tooShort: tooShort.status,
+    role: claims.role,
+    perms: (claims.perms ?? []).join(','),
+    forbidden: forbidden.status,
+    reused: `${reused.status} ${reused.error}`,
+    refreshedPerms: (claimsOf(refreshed.accessToken).perms ?? []).join(','),
+    afterDisable: `${afterDisable.status} ${afterDisable.error}`,
+  };
+  const want = {
+    invited: 'ops.read,support.read',
+    tooShort: 400,
+    role: 'ADMIN',
+    perms: 'ops.read,support.read',
+    forbidden: 403,
+    reused: '410 InvitationInvalid',
+    refreshedPerms: 'audit.read,support.read',
+    afterDisable: '403 AccountSuspended',
+  };
+  if (JSON.stringify(got) !== JSON.stringify(want)) {
+    throw new Error(`Staff invitation: got ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
+  }
+  console.log('Staff invitation: invited by email, accepted once with a 12+ character password, signed in with exactly the invited permissions; a change applies at the next refresh; disabled');
+}
+
 async function assertEmailVerification() {
   const email = `e2e.verify.${Date.now()}@example.com`;
   await axios.post(`${API_URL}/api/auth/register`, { email, password: 'password123', fullName: 'E2E Verify' }, { headers: { 'Accept-Language': 'en' } });
@@ -456,6 +548,94 @@ async function assertEmailVerification() {
   const want = { resendTooSoon: 429, wrongCode: 401, verified: 200, reused: 401, login: 200 };
   if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`Email verification: got ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
   console.log('Email verification: the code arrives by the test sender; resend within a minute 429; a wrong code 401, the right one verifies once, login 200');
+}
+
+/**
+ * #323: the people directory, account actions, staff list and audit log against docs/openapi/admin.json, for a
+ * fresh customer: found by exact email (masked in the answer), revealed (audited), suspended, reactivated and
+ * signed out everywhere, and every one of those actions is in the audit log.
+ */
+async function assertStaffPeopleAndAudit() {
+  await clearRateLimits();
+  const admin = { headers: { Authorization: `Bearer ${(await axios.post(`${API_URL}/api/auth/login`, { email: ADMIN_EMAIL, password: ADMIN_PASSWORD })).data.accessToken}` } };
+  const email = `e2e.person.${Date.now()}@example.com`;
+  const person = (await axios.post(`${API_URL}/api/auth/register`, { email, password: 'password123', fullName: 'E2E Person', role: 'CUSTOMER' })).data as { userId: string };
+  const id = person.userId;
+
+  matchesAdminPage('StaffUserView', (await axios.get(`${API_URL}/api/admin/users`, { ...admin, params: { limit: 20 } })).data, 'The people directory');
+  // The profile reaches user-service by event, a moment after the registration.
+  const found = {
+    items: await waitFor(
+      'the new person in the email search',
+      async () => matchesAdminContract('StaffUserSearchResult', (await axios.post(`${API_URL}/api/admin/users/search`, { email }, admin)).data, 'The email search').items,
+      (items: { id: string }[]) => items.length > 0,
+    ),
+  } as { items: { id: string; email: string }[] };
+  const page = matchesAdminContract('StaffUserDetail', (await axios.get(`${API_URL}/api/admin/users/${id}`, admin)).data, 'The person page');
+  const revealed = matchesAdminContract('RevealedField', (await axios.post(`${API_URL}/api/admin/users/${id}/reveal`, { field: 'email', reason: 'E2E: support call' }, admin)).data, 'The reveal');
+  const action = (name: string, reason: string) =>
+    axios.post(`${API_URL}/api/admin/auth/users/${id}/${name}`, { reason }, admin).then((response) => matchesAdminContract('AccountActionResult', response.data, `The ${name}`));
+  const suspended = await action('suspend', 'E2E: suspension check');
+  const reactivated = await action('reactivate', 'E2E: done');
+  // The suspension ended every session; sign in again so there is one to end.
+  await axios.post(`${API_URL}/api/auth/login`, { email, password: 'password123' });
+  const signedOut = await action('revoke-sessions', 'E2E: sign out everywhere');
+  const staff = (await axios.get(`${API_URL}/api/admin/auth/staff`, admin)).data as unknown[];
+  staff.forEach((member, index) => matchesAdminContract('StaffMember', member, `Staff member ${index}`));
+  matchesAdminContract('StaffRoleTemplates', (await axios.get(`${API_URL}/api/admin/auth/staff/role-templates`, admin)).data, 'The role templates');
+  const trail = await waitFor(
+    "the person's audit trail",
+    async () => matchesAdminPage('AuditEvent', (await axios.get(`${API_URL}/api/admin/audit`, { ...admin, params: page.auditTrail })).data, 'The audit log').items,
+    (items: { action: string }[]) => items.length >= 4,
+  );
+
+  const got = {
+    found: `${found.items.length} ${found.items[0]?.id === id} ${found.items[0]?.email.includes('•')}`,
+    page: `${page.role} ${page.hasAddress} ${page.email === found.items[0]?.email}`,
+    revealed: revealed.value === email,
+    actions: `${suspended.status} ${reactivated.status} ${signedOut.changed}`,
+    staff: staff.length > 0,
+    trail: trail.map((item: { action: string }) => item.action).sort().join(','),
+  };
+  const want = {
+    found: '1 true true',
+    page: 'CUSTOMER false true',
+    revealed: true,
+    actions: 'SUSPENDED ACTIVE true',
+    staff: true,
+    trail: 'pii.reveal,user.reactivate,user.revoke_sessions,user.suspend',
+  };
+  if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`Staff people pages: got ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
+  console.log('Staff people pages: directory, exact search (masked), page, reveal, suspend, reactivate, sign out everywhere, staff list and audit trail match the admin contract');
+}
+
+/**
+ * #323: the staff driver pages and the documents viewer URL, checked against docs/openapi/admin.json. The
+ * seeded driver has no documents, so the viewer URL is a 404 for staff and a 403 for the driver.
+ */
+async function assertStaffDriverPages(driverAuth: { headers: { Authorization: string } }) {
+  await clearRateLimits();
+  const admin = { headers: { Authorization: `Bearer ${(await axios.post(`${API_URL}/api/auth/login`, { email: ADMIN_EMAIL, password: ADMIN_PASSWORD })).data.accessToken}` } };
+  const me = (await axios.get(`${API_URL}/api/drivers/me`, driverAuth)).data as { id: string };
+
+  const list = matchesAdminPage('StaffDriverRow', (await axios.get(`${API_URL}/api/admin/drivers`, { ...admin, params: { limit: 100 } })).data, 'The staff driver list');
+  matchesAdminPage('StaffDriverRow', (await axios.get(`${API_URL}/api/admin/drivers/queue`, admin)).data, 'The driver queue');
+  const page = matchesAdminContract('StaffDriverDetail', (await axios.get(`${API_URL}/api/admin/drivers/${me.id}`, admin)).data, 'The staff driver page');
+  const documentUrl = `${API_URL}/api/admin/drivers/${me.id}/documents/selfie/read-url`;
+  const staffRead = await outcomeOf(axios.post(documentUrl, {}, admin));
+  const driverRead = await outcomeOf(axios.post(documentUrl, {}, driverAuth));
+  const badType = await outcomeOf(axios.post(`${API_URL}/api/admin/drivers/${me.id}/documents/passport/read-url`, {}, admin));
+
+  const got = {
+    listed: list.items.some((row: { id: string }) => row.id === me.id),
+    page: `${page.driver.id === me.id} ${page.application.driverId === me.id}`,
+    staffRead: staffRead.status,
+    driverRead: driverRead.status,
+    badType: badType.status,
+  };
+  const want = { listed: true, page: 'true true', staffRead: 404, driverRead: 403, badType: 400 };
+  if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`Staff driver pages: got ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
+  console.log('Staff driver pages: list, queue and page match the admin contract; the documents URL is staff-only (404 without a document, 403 for the driver)');
 }
 
 /**
@@ -531,14 +711,48 @@ async function assertRestaurantApplication(customerAuth: { headers: { Authorizat
   const staleReview = await failure(
     axios.post(`${API_URL}/api/restaurants/${id}/review`, { decision: 'APPROVED', submittedAt: first.submittedAt }, admin),
   );
-  const approved = (
-    await axios.post(`${API_URL}/api/restaurants/${id}/review`, { decision: 'APPROVED', submittedAt: second.submittedAt }, admin)
-  ).data;
+  // #323: the console's queue and restaurant page, as the contract describes them.
+  const queue = matchesAdminPage('StaffRestaurantRow', (await axios.get(`${API_URL}/api/admin/restaurants/queue`, { ...admin, params: { limit: 100 } })).data, 'The restaurant queue');
+  const inQueue = queue.items.some((row: { id: string }) => row.id === id);
+  const staffPage = matchesAdminContract('StaffRestaurantDetail', (await axios.get(`${API_URL}/api/admin/restaurants/${id}`, admin)).data, 'The staff restaurant page');
+  // #215: the staff approval route: audited (#213) and the owner is told (notification-service).
+  const approved = matchesAdminContract('StaffRestaurantApplication', (
+    await axios.post(
+      `${API_URL}/api/admin/restaurants/${id}/review`,
+      { decision: 'APPROVED', submittedAt: second.submittedAt, reason: 'E2E: application complete' },
+      admin,
+    )
+  ).data, 'The approval');
   const opened = (await axios.patch(`${API_URL}/api/restaurants/${id}/status`, { status: 'OPEN' }, ownerAuth)).data;
   const publicCard = (await axios.get(`${API_URL}/api/restaurants/${id}`)).data;
   const listed = (await axios.get(`${API_URL}/api/restaurants`, { params: { search: name } })).data.items.length;
-  // Leave it closed so it can't take part in the rest of the run.
-  await axios.patch(`${API_URL}/api/restaurants/${id}/status`, { status: 'CLOSED' }, ownerAuth);
+  const audited = await waitFor(
+    'the approval in the audit log',
+    async () => (await axios.get(`${API_URL}/api/admin/audit`, { ...admin, params: { targetType: 'RESTAURANT', targetId: id } })).data.items,
+    (items: { action: string; reason: string }[]) => items.length > 0,
+  );
+  const notified = await waitFor(
+    "the owner's notice of the approval",
+    async () => (await axios.get(`${API_URL}/api/notifications`, ownerAuth)).data.items,
+    (items: { messageKey?: string }[]) => items.some((item) => item.messageKey === 'restaurant.application_approved'),
+  );
+  // #215 (owner decision): a suspended restaurant disappears from customers at once, and comes back CLOSED.
+  const suspend = { reason: 'E2E: suspension check' };
+  matchesAdminContract('RestaurantActionResult', (await axios.post(`${API_URL}/api/admin/restaurants/${id}/suspend`, suspend, admin)).data, 'The suspension');
+  const repeatSuspend = (await axios.post(`${API_URL}/api/admin/restaurants/${id}/suspend`, suspend, admin)).data.changed;
+  const suspendedCard = await failure(axios.get(`${API_URL}/api/restaurants/${id}`));
+  const suspendedListed = (await axios.get(`${API_URL}/api/restaurants`, { params: { search: name } })).data.items.length;
+  const reactivated = matchesAdminContract(
+    'RestaurantActionResult',
+    (await axios.post(`${API_URL}/api/admin/restaurants/${id}/reactivate`, { reason: 'E2E: done' }, admin)).data,
+    'The reactivation',
+  ).restaurant.status;
+  const staffActions = await waitFor(
+    'the suspension and reactivation in the audit log',
+    async () => (await axios.get(`${API_URL}/api/admin/audit`, { ...admin, params: { targetType: 'RESTAURANT', targetId: id } })).data.items,
+    (items: { action: string }[]) => items.length >= 3,
+  );
+  // Leave it closed (as reactivated) so it can't take part in the rest of the run.
 
   const got = {
     draft: created.approvalStatus,
@@ -558,6 +772,12 @@ async function assertRestaurantApplication(customerAuth: { headers: { Authorizat
     opened: opened.status,
     publicCard: `${publicCard.approvalStatus} ${publicCard.cuisineTags.join(',')} ${'contactPhone' in publicCard || 'legalName' in publicCard}`,
     listed,
+    audited: `${audited[0].action} ${audited[0].reason}`,
+    notified: notified.some((item: { messageKey?: string }) => item.messageKey === 'restaurant.application_approved'),
+    suspended: `${repeatSuspend} ${suspendedCard.status} ${suspendedListed}`,
+    reactivated,
+    staffActions: staffActions.map((item: { action: string }) => item.action).join(','),
+    staffQueue: `${inQueue} ${staffPage.application.approvalStatus} ${staffPage.restaurant.contactPhone?.includes('•')}`,
   };
   const want = {
     draft: 'DRAFT',
@@ -577,12 +797,18 @@ async function assertRestaurantApplication(customerAuth: { headers: { Authorizat
     opened: 'OPEN',
     publicCard: 'APPROVED Seafood false',
     listed: 1,
+    audited: 'restaurant.approve E2E: application complete',
+    notified: true,
+    suspended: 'false 404 0',
+    reactivated: 'CLOSED',
+    staffActions: 'restaurant.reactivate,restaurant.suspend,restaurant.approve',
+    staffQueue: 'true SUBMITTED true',
   };
   if (JSON.stringify(got) !== JSON.stringify(want)) {
     throw new Error(`Restaurant application: got ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`);
   }
   console.log(
-    'Restaurant application: a draft is hidden, unorderable and unopenable; one per owner; submit lists what is missing; rejected with a note, resubmitted, a stale review 409, approved, opened and listed',
+    'Restaurant application: a draft is hidden, unorderable and unopenable; one per owner; submit lists what is missing; rejected with a note, resubmitted, a stale review 409, approved by staff (audited, owner notified), opened and listed; suspended (hidden, a repeat no-op) and reactivated',
   );
 }
 
@@ -619,8 +845,11 @@ async function runE2E() {
     await assertPasswordChange();
     await assertPasswordReset();
     await assertAccountSuspension();
+    await assertStaffInvitation();
     await assertEmailVerification();
     await assertRestaurantApplication(customerAuth);
+    await assertStaffDriverPages(driverAuth);
+    await assertStaffPeopleAndAudit();
 
     // 1. Get Restaurants
     const restaurantsRes = await axios.get(`${API_URL}/api/restaurants`, customerAuth);

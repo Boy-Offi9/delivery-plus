@@ -35,11 +35,25 @@ Published as `/api/admin/drivers`:
 | `GET /admin/drivers` | `support.read` | Drivers newest first: `status`, `verificationStatus`, `licenceExpiringWithinDays` (driving or vehicle licence ends by that Cairo date), `q` (plate prefix, any case, LIKE wildcards refused). |
 | `GET /admin/drivers/queue` | `onboarding.review` | Submitted applications still `PENDING`, oldest submission first. |
 | `GET /admin/drivers/:id` | `support.read` | The staff application view (fields, current documents, review history), the driver row, and the ledger balance and rating from delivery-service. |
+| `POST /admin/drivers/:id/documents/:type/read-url` | `onboarding.review` | A 5-minute URL to one current document for the console's viewer (#323): the same recorded read as `POST /drivers/:id/documents/:type/read-url`, `Cache-Control: no-store`, 60 a minute, no reason (it changes nothing). |
 
 - Rows carry the driver's full name from user-service (`POST /internal/users/names`, names only). When user-service doesn't answer, `fullName` is null; when delivery-service doesn't, `summary` is null. Nothing is made up.
-- The page lists document metadata, not URLs. A document is opened through `POST /drivers/:id/documents/:type/read-url` (`onboarding.review`), which records the read (#207).
+- The page lists document metadata, not URLs. A document is opened through `POST /admin/drivers/:id/documents/:type/read-url` (`onboarding.review`, #323), or the older `POST /drivers/:id/documents/:type/read-url`; both record the read (#207).
+- The response shapes are named schemas in `docs/openapi/admin.json` (`StaffDriverRow`, `StaffDriverDetail`, …, #323). They allow no other fields, and the backend E2E checks real responses against them.
 - No row carries the national-ID hash.
 - `GET /internal/drivers/by-user/:userId` (SYSTEM, user-service only) gives the driver id of a person for the staff person page.
+
+## Staff actions (#215)
+Published as `/api/admin/drivers/:id/...`. Each needs a `reason` (for the audit log, never shown to the driver), stages one audit event (#213) in the same transaction, and tells the driver. A repeat changes nothing and records nothing.
+
+| Route | Permission | Effect |
+| --- | --- | --- |
+| `POST :id/review` `{decision, note?, submittedAt, reason}` | `onboarding.review` | The #207 decision on that exact submission (compare-and-set); `note` is what the driver reads. |
+| `POST :id/review/undo` `{reason}` | `onboarding.review` | #318: the reviewer withdraws their own latest decision within **10 seconds** (database clock): back to `PENDING` with the same submission, an online driver goes `OFFLINE`, a `WITHDRAWN` row joins the review history (migration 011), the driver is told. A repeat is a no-op. `409 UndoWindowClosed` after 10 s, `409 UndoNotAllowed` for anyone else's decision, `409 DriverOnDelivery` once the driver took a job. |
+| `POST :id/suspend` `{reason}` | `ops.act` | `OFFLINE`/`AVAILABLE` → `SUSPENDED` now. A **BUSY driver finishes the current delivery first**: the request is kept (`suspensionRequestedAt`, migration 010) and the release at the end of the job lands on `SUSPENDED` instead of `AVAILABLE`, in one SQL statement, so a release racing the suspension can't lose it. |
+| `POST :id/reactivate` `{reason}` | `ops.act` | `SUSPENDED` → `OFFLINE` (the driver goes online again themselves), or a BUSY driver's pending suspension is withdrawn. |
+
+`PATCH /drivers/:id/verification` and `POST /drivers/:id/application/review` stay for one release (deprecated), then go.
 
 ## Dispatch fairness (#210)
 

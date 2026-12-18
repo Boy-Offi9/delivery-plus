@@ -11,6 +11,8 @@ import { DataSource } from 'typeorm';
 import { Restaurant } from '../entities/restaurant.entity';
 import { RestaurantReview } from '../entities/restaurant-review.entity';
 import { buildTypeOrmConfig } from '../database/typeorm.config';
+import { ListRestaurantsQueryDto } from '../dto/list-restaurants-query.dto';
+import { AdminAudit } from '@food-delivery/shared';
 import { RestaurantsRepository } from './restaurants.repository';
 
 const DATABASE_URL = process.env.RESTAURANT_TEST_DATABASE_URL;
@@ -78,4 +80,65 @@ describeDb('RestaurantsRepository.findForAdmin (PostgreSQL integration, #214)', 
     expect(names(await repo.findByContactPhone('+201011111111'))).toEqual(['Koshary Abou Tarek']);
     expect(await repo.findByContactPhone('+2010111')).toEqual([]);
   });
+
+  it('suspends and reactivates in a transaction with one audit event each, idempotently, and hides a suspended one from customers (#215)', async () => {
+    const [[zooba]] = await repo.findForAdmin({ namePrefix: 'zooba' }, 1, 1);
+    const act = (kind: 'suspend' | 'reactivate') =>
+      repo.transaction(async (manager) => {
+        const change = kind === 'suspend' ? await repo.suspend(manager, zooba.id) : await repo.reactivate(manager, zooba.id);
+        if (change) {
+          await AdminAudit.record(manager, {
+            actor: { id: randomUUID() },
+            permission: 'ops.act',
+            action: `restaurant.${kind}`,
+            targetType: 'RESTAURANT',
+            targetId: zooba.id,
+            reason: 'Integration test',
+            before: change.before,
+            after: change.after,
+            service: 'restaurant-service',
+          });
+        }
+        return change;
+      });
+    const publicNames = async () =>
+      (await repo.list(Object.assign(new ListRestaurantsQueryDto(), { page: 1, limit: 50, sortBy: 'createdAt', sortOrder: 'DESC' }), 5))[0].map((item) => item.restaurant.name);
+
+    expect(await publicNames()).toContain('Zooba');
+    expect(await act('suspend')).toEqual({ before: { status: 'BUSY' }, after: { status: 'SUSPENDED' } });
+    expect(await act('suspend')).toBeNull();
+    expect(await publicNames()).not.toContain('Zooba');
+
+    expect(await act('reactivate')).toEqual({ before: { status: 'SUSPENDED' }, after: { status: 'CLOSED' } });
+    expect(await act('reactivate')).toBeNull();
+    expect(await publicNames()).toContain('Zooba');
+
+    const actions = await ds.query(`SELECT "payload"->'payload'->>'action' AS "action" FROM "outbox_events" WHERE "payload"->'payload'->>'targetId' = $1 ORDER BY "id"`, [zooba.id]);
+    expect(actions.map((row: { action: string }) => row.action)).toEqual(['restaurant.suspend', 'restaurant.reactivate']);
+  });
+
+  it("undoes the reviewer's own decision within the window, once, and refuses others and a closed window (#318)", async () => {
+    const reviewer = randomUUID();
+    const decided = async (by: string, decision: 'APPROVED' | 'REJECTED') => {
+      const [row] = await ds.query(
+        `INSERT INTO "restaurants" ("ownerId", "name", "address", "status", "approvalStatus", "submittedAt", "approvedAt")
+         VALUES ($1, $2, 'Cairo', 'OPEN', $3::varchar, '2026-11-20T00:00:00Z', CASE WHEN $3::text = 'APPROVED' THEN now() END) RETURNING "id"`,
+        [randomUUID(), `Undo ${randomUUID().slice(0, 6)}`, decision],
+      );
+      await ds.query(`INSERT INTO "restaurant_reviews" ("restaurantId", "reviewerUserId", "decision", "applicationSubmittedAt") VALUES ($1, $2, $3, '2026-11-20T00:00:00Z')`, [row.id, by, decision]);
+      return row.id as string;
+    };
+    const id = await decided(reviewer, 'APPROVED');
+    const hook = jest.fn().mockResolvedValue(undefined);
+    expect(await repo.undoDecision(id, reviewer, 10, hook)).toBe('undone');
+    expect(await repo.undoDecision(id, reviewer, 10, hook)).toBe('repeat');
+    expect(hook).toHaveBeenCalledTimes(1);
+    expect(await repo.findById(id)).toMatchObject({ approvalStatus: 'SUBMITTED', status: 'CLOSED', approvedAt: null });
+    const decisions = await ds.query(`SELECT "decision" FROM "restaurant_reviews" WHERE "restaurantId" = $1 ORDER BY "reviewedAt", "id"`, [id]);
+    expect(decisions.map((r: { decision: string }) => r.decision)).toEqual(['APPROVED', 'WITHDRAWN']);
+
+    expect(await repo.undoDecision(await decided(randomUUID(), 'REJECTED'), reviewer, 10)).toBe('not-allowed');
+    expect(await repo.undoDecision(await decided(reviewer, 'REJECTED'), reviewer, -1)).toBe('window-closed');
+  });
 });
+
