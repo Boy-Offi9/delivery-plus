@@ -114,6 +114,7 @@ describe('OrdersService', () => {
       userClient,
       { pricing: DEFAULT_PRICING } as any,
       { payment: jest.fn(), delivery: jest.fn(), notifications: jest.fn() } as any,
+      { lookupByContact: jest.fn().mockResolvedValue([]) } as any,
     );
   });
 
@@ -193,6 +194,7 @@ describe('OrdersService', () => {
         userClient,
         { pricing: DEFAULT_PRICING, phoneVerificationRequired: true } as any,
         { payment: jest.fn(), delivery: jest.fn(), notifications: jest.fn() } as any,
+        { lookupByContact: jest.fn().mockResolvedValue([]) } as any,
       );
     }
 
@@ -1072,6 +1074,7 @@ describe('OrdersService · Order 360 (#217)', () => {
       {} as any,
       { pricing: DEFAULT_PRICING } as any,
       timeline as any,
+      { lookupByContact: jest.fn().mockResolvedValue([]) } as any,
     );
   });
 
@@ -1144,5 +1147,61 @@ describe('OrdersService · Order 360 (#217)', () => {
       expect(result.items[0].details.reason).toBe('Kitchen closed early');
       expect(result.items[0].actor).toEqual({ type: 'RESTAURANT', id: 'r1' });
     });
+  });
+});
+
+describe('OrdersService.searchForAdmin (#217 order search)', () => {
+  const ordersRepo = { findForAdmin: jest.fn() };
+  let searchService: OrdersService;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    searchService = new OrdersService(
+      ordersRepo as never,
+      {} as never,
+      {} as never,
+      { kick: jest.fn() } as never,
+      { subscribe: jest.fn(), start: jest.fn() } as never,
+      {} as never,
+      { pricing: DEFAULT_PRICING } as never,
+      {} as never,
+      { lookupByContact: jest.fn() } as never,
+    );
+  });
+
+  function directory(result: string[] | null) {
+    (searchService as never as { userDirectory: { lookupByContact: jest.Mock } }).userDirectory.lookupByContact.mockResolvedValue(result);
+  }
+
+  it('filters orders by the resolved user ids', async () => {
+    directory(['user-9']);
+    ordersRepo.findForAdmin.mockResolvedValue([[{ id: 'order-1' }], 1]);
+    const result = await searchService.searchForAdmin({ phone: '+201012345678', page: 1, limit: 20, sort: 'createdAt:desc' } as never);
+    expect(
+      (searchService as never as { userDirectory: { lookupByContact: jest.Mock } }).userDirectory.lookupByContact,
+    ).toHaveBeenCalledWith({ phone: '+201012345678' });
+    expect(ordersRepo.findForAdmin).toHaveBeenCalledWith(1, 20, { customerIds: ['user-9'], sort: 'DESC' });
+    expect(result).toMatchObject({ items: [{ id: 'order-1' }], total: 1, unavailable: [] });
+  });
+
+  it('rejects a body with both or neither of phone and email', async () => {
+    await expect(searchService.searchForAdmin({ phone: '+201012345678', email: 'a@example.com' } as never)).rejects.toThrow(
+      'Send exactly one of phone or email.',
+    );
+    await expect(searchService.searchForAdmin({} as never)).rejects.toThrow('Send exactly one of phone or email.');
+  });
+
+  it('reports the USER slice unavailable when user-service does not answer', async () => {
+    directory(null);
+    const result = await searchService.searchForAdmin({ email: 'a@example.com', page: 1, limit: 20, sort: 'createdAt:desc' } as never);
+    expect(result).toMatchObject({ items: [], total: 0, unavailable: ['USER'] });
+    expect(ordersRepo.findForAdmin).not.toHaveBeenCalled();
+  });
+
+  it('returns an honest empty page when the contact matches nobody', async () => {
+    directory([]);
+    const result = await searchService.searchForAdmin({ email: 'nobody@example.com', page: 1, limit: 20, sort: 'createdAt:desc' } as never);
+    expect(result).toMatchObject({ items: [], total: 0, unavailable: [] });
+    expect(ordersRepo.findForAdmin).not.toHaveBeenCalled();
   });
 });
