@@ -1,8 +1,9 @@
-import { Controller, Get, Param, ParseUUIDPipe, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard, PermissionsGuard, RateLimitGuard, RequirePermissions } from '@food-delivery/shared';
 import { OrdersService } from '../services/orders.service';
 import { AdminListOrdersQueryDto } from '../dto/admin-list-orders-query.dto';
+import { AdminOrderSearchDto } from '../dto/admin-order-search.dto';
 
 /**
  * #212: staff admin routes. Each service owns its own `/admin` route space; the
@@ -26,6 +27,23 @@ export class AdminOrdersController {
   })
   list(@Query() query: AdminListOrdersQueryDto) {
     return this.ordersService.listForAdmin(query);
+  }
+
+  /**
+   * #217 (owner decision 2026-11-27): search orders by the customer's phone or email. The
+   * contact is in the JSON body, never the URL, so it cannot land in gateway or service
+   * access logs; exact match only after normalisation, no prefix or fuzzy search.
+   */
+  @Post('search')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions('support.read')
+  @ApiOperation({
+    summary: "Search orders by the customer's phone or email (staff with support.read, #217)",
+    description:
+      'The phone or email goes in the JSON body, never the URL, and is never logged. Exact match only: the phone is normalised to E.164, the email lowercased and trimmed. When user-service does not answer, the response reports unavailable: ["USER"] instead of an empty search.',
+  })
+  search(@Body() dto: AdminOrderSearchDto) {
+    return this.ordersService.searchForAdmin(dto);
   }
 
   @Get(':id/timeline')

@@ -6,10 +6,16 @@ import { AdminOrdersController } from './admin-orders.controller';
 import { AdminListOrdersQueryDto } from '../dto/admin-list-orders-query.dto';
 import { OrdersRepository } from '../repositories/orders.repository';
 
-const ordersServiceMock = { listForAdmin: jest.fn(), adminGetById: jest.fn(), adminTimeline: jest.fn() } as unknown as {
+const ordersServiceMock = {
+  listForAdmin: jest.fn(),
+  adminGetById: jest.fn(),
+  adminTimeline: jest.fn(),
+  searchForAdmin: jest.fn(),
+} as unknown as {
   listForAdmin: jest.Mock;
   adminGetById: jest.Mock;
   adminTimeline: jest.Mock;
+  searchForAdmin: jest.Mock;
 };
 
 describe('AdminOrdersController (#212)', () => {
@@ -50,6 +56,22 @@ describe('AdminOrdersController (#217)', () => {
     ordersServiceMock.adminTimeline.mockResolvedValueOnce(timeline);
     expect(await controller.timeline('order-1')).toBe(timeline);
     expect(ordersServiceMock.adminTimeline).toHaveBeenCalledWith('order-1');
+  });
+});
+
+describe('AdminOrdersController order search (#217)', () => {
+  it('requires support.read on the search route', () => {
+    const reflector = new Reflector();
+    expect(reflector.get<string[]>(PERMISSIONS_KEY, AdminOrdersController.prototype.search)).toEqual(['support.read']);
+  });
+
+  it('serves the search from the service, body as sent', async () => {
+    const controller = new AdminOrdersController(ordersServiceMock as never);
+    const dto = { phone: '+201012345678', page: 1, limit: 20, sort: 'createdAt:desc' } as never;
+    const result = { items: [], page: 1, limit: 20, total: 0, totalPages: 1, unavailable: [] };
+    ordersServiceMock.searchForAdmin.mockResolvedValueOnce(result);
+    expect(await controller.search(dto)).toBe(result);
+    expect(ordersServiceMock.searchForAdmin).toHaveBeenCalledWith(dto);
   });
 });
 

@@ -57,8 +57,10 @@ import { historyActorFor } from '../common/order-history-actor';
 import { UpdateOrderStatusDto } from '../dto/update-order-status.dto';
 import { CreateOrderDto } from '../dto/create-order.dto';
 import { AdminListOrdersQueryDto } from '../dto/admin-list-orders-query.dto';
+import { AdminOrderSearchDto } from '../dto/admin-order-search.dto';
 import { TimelineItem } from '../dto/admin-order-timeline.dto';
 import { TimelineClients } from '../common/timeline-clients.client';
+import { UserDirectoryClient } from '../common/user-directory.client';
 import { Order } from '../entities/order.entity';
 
 /** The order event for each status an order can be moved to. */
@@ -119,6 +121,7 @@ export class OrdersService implements OnModuleInit {
     private readonly userClient: UserServiceClient,
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     private readonly timeline: TimelineClients,
+    private readonly userDirectory: UserDirectoryClient,
   ) {}
 
   async onModuleInit() {
@@ -409,6 +412,39 @@ export class OrdersService implements OnModuleInit {
       sort: query.sort === 'createdAt:asc' ? 'ASC' : 'DESC',
     });
     return { items, page: query.page, limit: query.limit, total, totalPages: Math.ceil(total / query.limit) || 1 };
+  }
+
+  /**
+   * #217 (owner decision 2026-11-27): search orders by the customer's phone or email. The
+   * contact arrives in the POST body (never the URL), is resolved to user ids through
+   * user-service's internal lookup, and the orders are filtered by customerId. Exact match
+   * only, after normalisation; the contact is never logged anywhere on this path.
+   * When user-service does not answer, the slice is reported unavailable, never made up.
+   */
+  async searchForAdmin(dto: AdminOrderSearchDto): Promise<{
+    items: Order[];
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+    unavailable: string[];
+  }> {
+    if (!!dto.phone === !!dto.email) {
+      throw new BadRequestError('Send exactly one of phone or email.');
+    }
+    const contact = dto.phone ? { phone: dto.phone } : { email: dto.email };
+    const userIds = await this.userDirectory.lookupByContact(contact);
+    if (userIds === null) {
+      return { items: [], page: dto.page, limit: dto.limit, total: 0, totalPages: 1, unavailable: ['USER'] };
+    }
+    if (!userIds.length) {
+      return { items: [], page: dto.page, limit: dto.limit, total: 0, totalPages: 1, unavailable: [] };
+    }
+    const [items, total] = await this.orders.findForAdmin(dto.page, dto.limit, {
+      customerIds: userIds,
+      sort: dto.sort === 'createdAt:asc' ? 'ASC' : 'DESC',
+    });
+    return { items, page: dto.page, limit: dto.limit, total, totalPages: Math.ceil(total / dto.limit) || 1, unavailable: [] };
   }
 
   /**

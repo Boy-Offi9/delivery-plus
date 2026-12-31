@@ -46,6 +46,20 @@ export class ProfilesRepository {
     return matches[0] ?? null;
   }
 
+  /** #217 order search: the profile for this email, exact match, lowercased. Null on duplicates. */
+  async findByEmail(email: string): Promise<UserProfile | null> {
+    const matches = await this.repo
+      .createQueryBuilder('p')
+      .where('LOWER(p.email) = :email', { email: email.trim().toLowerCase() })
+      .take(2)
+      .getMany();
+    if (matches.length > 1) {
+      this.logger.warn(`profile.email_duplicate users=${matches.map((match) => match.id).join(',')}`);
+      return null;
+    }
+    return matches[0] ?? null;
+  }
+
   /** #214: profile-side filters of the staff directory. */
   private adminFilter(filter: ProfileFilter): SelectQueryBuilder<UserProfile> {
     const qb = this.repo.createQueryBuilder('p');

@@ -230,6 +230,7 @@ export class OrdersRepository {
       q?: string;
       id?: string;
       customerId?: string;
+      customerIds?: string[];
       restaurantId?: string;
       sort?: 'ASC' | 'DESC';
     } = {},
@@ -238,6 +239,7 @@ export class OrdersRepository {
     if (options.statuses) where.status = In(options.statuses);
     if (options.id) where.id = options.id;
     if (options.customerId) where.customerId = options.customerId;
+    if (options.customerIds?.length) where.customerId = In(options.customerIds);
     if (options.restaurantId) where.restaurantId = options.restaurantId;
 
     // q is a free-text probe, never a leak: it only matches full ids typed by staff.
